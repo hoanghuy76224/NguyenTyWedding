@@ -888,7 +888,7 @@
 
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-  import { getFirestore, collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, serverTimestamp, setDoc, getDoc, updateDoc }
+  import { getFirestore, collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, serverTimestamp, setDoc, getDoc, updateDoc, onSnapshot }
     from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
   const firebaseConfig = {
     apiKey: "AIzaSyDKojhw5-SFWukGSN_oSjw5vxJngrfIogo",
@@ -933,8 +933,25 @@
       async save(d){ return setDoc(doc(db, "checklist_nguyenty", "main"), Object.assign({}, d, {updatedAt: serverTimestamp()})); }
     },
     invites: {
-      async load(){ const s = await getDoc(doc(db, "checklist_nguyenty", "invites")); return s.exists() ? (s.data().items || []) : null; },
-      async save(items){ return setDoc(doc(db, "checklist_nguyenty", "invites"), { items: items, updatedAt: serverTimestamp() }); }
+      ref(){ return doc(db, "checklist_nguyenty", "invites"); },
+      async load(){ const s = await getDoc(this.ref()); return s.exists() ? (s.data().items || []) : null; },
+      async save(items){ return setDoc(this.ref(), { items: items, updatedAt: serverTimestamp() }); },
+      watch(cb, onErr){ return onSnapshot(this.ref(), s => cb(s.exists() ? (s.data().items || []) : null), onErr); },
+      async add(item){
+        const cur = (await this.load()) || [];
+        const norm = t => String(t||"").trim().toLowerCase();
+        const next = cur.filter(it => it && norm(it.name) !== norm(item.name));
+        next.unshift(item);
+        await this.save(next);
+        return next;
+      },
+      async remove(name){
+        const cur = (await this.load()) || [];
+        const norm = t => String(t||"").trim().toLowerCase();
+        const next = cur.filter(it => it && norm(it.name) !== norm(name));
+        await this.save(next);
+        return next;
+      }
     }
 
   };
@@ -1263,8 +1280,8 @@ window.addEventListener("resize", () => {
     a.download='khach-moi-nguyenty.csv'; document.body.appendChild(a); a.click(); a.remove();
   });
 
-  /* ===== link mời: tạo + lưu lại danh sách (đồng bộ Firestore) ===== */
-  var INV_KEY='hn_invites', INV_MIG='hn_invites_synced_nguyenty';
+  /* ===== link mời: tạo + lưu lại danh sách (đồng bộ realtime Firestore) ===== */
+  var INV_KEY='hn_invites', INV_MIG='hn_invites_synced_nguyenty', invUnsub=null;
   function invLoadLocal(){ try{ return JSON.parse(localStorage.getItem(INV_KEY)||'[]'); }catch(e){ return []; } }
   var INV=invLoadLocal();
   function invLoad(){ return INV; }
@@ -1279,33 +1296,38 @@ window.addEventListener("resize", () => {
       }
     });
   }
+  function invApplyCloud(cloud){
+    var local=invLoadLocal(), migrated=false;
+    try{ migrated=localStorage.getItem(INV_MIG)==='1'; }catch(e){}
+    if(cloud===null){
+      if(local.length){ invSave(local); }
+      else { try{ localStorage.setItem(INV_MIG,'1'); }catch(e){} }
+      return;
+    }
+    if(!migrated && local.length){
+      var map={}, merged=[];
+      cloud.concat(local).forEach(function(it){
+        if(!it||!it.name) return;
+        var k=norm(it.name);
+        if(!map[k] || (it.at||0)>(map[k].at||0)) map[k]=it;
+      });
+      Object.keys(map).forEach(function(k){ merged.push(map[k]); });
+      merged.sort(function(a,b){ return (b.at||0)-(a.at||0); });
+      invSave(merged);
+    } else {
+      invSaveLocal(cloud);
+      try{ localStorage.setItem(INV_MIG,'1'); }catch(e){}
+    }
+    render();
+    window.dispatchEvent(new Event('qk-data'));
+  }
   function invSyncFromCloud(){
     if(!window.WeddingDB || !window.WeddingDB.invites) return;
-    window.WeddingDB.invites.load().then(function(cloud){
-      var local=invLoadLocal(), migrated=false;
-      try{ migrated=localStorage.getItem(INV_MIG)==='1'; }catch(e){}
-      if(cloud===null){
-        if(local.length){ invSave(local); }
-        else { try{ localStorage.setItem(INV_MIG,'1'); }catch(e){} }
-        return;
-      }
-      if(!migrated && local.length){
-        var map={}, merged=[];
-        cloud.concat(local).forEach(function(it){
-          if(!it||!it.name) return;
-          var k=norm(it.name);
-          if(!map[k] || (it.at||0)>(map[k].at||0)) map[k]=it;
-        });
-        Object.keys(map).forEach(function(k){ merged.push(map[k]); });
-        merged.sort(function(a,b){ return (b.at||0)-(a.at||0); });
-        invSave(merged);
-      } else {
-        invSaveLocal(cloud);
-        try{ localStorage.setItem(INV_MIG,'1'); }catch(e){}
-      }
-      render();
-      window.dispatchEvent(new Event('qk-data'));
-    }).catch(function(err){ console.error('Load invites error:', err); });
+    if(!invUnsub && window.WeddingDB.invites.watch){
+      invUnsub = window.WeddingDB.invites.watch(invApplyCloud, function(err){ console.error('Watch invites error:', err); });
+    } else {
+      window.WeddingDB.invites.load().then(invApplyCloud).catch(function(err){ console.error('Load invites error:', err); });
+    }
   }
   function copyText(t, b, label){
     (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){ b.textContent='Đã chép ✓'; setTimeout(function(){b.textContent=label;},1500); })
@@ -1324,7 +1346,12 @@ window.addEventListener("resize", () => {
     });
     box.innerHTML=h;
     box.querySelectorAll('[data-c]').forEach(function(b){ b.onclick=function(){ copyText(a[+b.dataset.c].link,b,'Chép'); }; });
-    box.querySelectorAll('[data-x]').forEach(function(b){ b.onclick=function(){ var arr=invLoad(); arr.splice(+b.dataset.x,1); invSave(arr); render(); }; });
+    box.querySelectorAll('[data-x]').forEach(function(b){ b.onclick=function(){
+      var item=a[+b.dataset.x]; if(!item) return;
+      var arr=invLoad().filter(function(it){ return norm(it.name)!==norm(item.name); });
+      invSaveLocal(arr); render();
+      whenDB(function(){ if(window.WeddingDB&&window.WeddingDB.invites) window.WeddingDB.invites.remove(item.name).catch(function(err){ console.error('Remove invite error:', err); }); });
+    }; });
     document.getElementById('admCopyAll').onclick=function(){
       copyText(a.map(function(it){ return it.name+' ('+((it.side==='trai')?'nhà trai':'nhà gái')+'): '+it.link; }).join('\n'), this, 'Chép tất cả');
     };
@@ -1337,9 +1364,16 @@ window.addEventListener("resize", () => {
       var u=new URL(location.origin+location.pathname); u.searchParams.set('to',name.slice(0,80)); var link=u.href, invitation={name:name.slice(0,80),link:link};
       document.getElementById('admLinkText').textContent=link; out.classList.add('on');
       document.getElementById('admCopyLink').onclick=function(){ copyText(link,this,'Sao chép'); };
-      var a=invLoad().filter(function(it){ return it.name!==invitation.name; });
-      a.unshift({name:invitation.name, side:SIDE, link:link, at:Date.now()}); invSave(a);
+      var newItem={name:invitation.name, side:SIDE, link:link, at:Date.now()};
+      var a=invLoad().filter(function(it){ return norm(it.name)!==norm(invitation.name); });
+      a.unshift(newItem); invSaveLocal(a);
       document.getElementById('admGuestFor').value=''; render();
+      if(window.WeddingDB && window.WeddingDB.invites){
+        var synced=await window.WeddingDB.invites.add(newItem);
+        invSaveLocal(synced);
+        try{ localStorage.setItem(INV_MIG,'1'); }catch(e){}
+        render();
+      } else { invSave(a); }
     } catch(error){ alert(error.message || 'Chưa tạo được link, vui lòng thử lại.'); }
     finally{ button.disabled=false; button.textContent='Tạo link'; }
   });
