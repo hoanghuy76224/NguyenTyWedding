@@ -764,7 +764,7 @@
         <div class="qk-pane" id="qkGs" data-t="gs">
           <div class="qk-invite">
             <h3>Tạo link mời có tên khách</h3>
-            <p>Nhập tên khách để tạo link thiệp cá nhân hóa, không cần đăng nhập Google. Danh sách link tạo ra được lưu trên máy này.</p>
+            <p>Nhập tên khách để tạo link thiệp cá nhân hóa, không cần đăng nhập Google. Danh sách link tạo ra được đồng bộ tự động giữa các thiết bị.</p>
             <div class="row">
               <input type="text" id="admGuestFor" placeholder="Tên khách (vd: Anh Minh &amp; gia đình)" maxlength="80">
               <select id="admGuestSide" style="padding:10px 12px;border:1px solid #eadfda;border-radius:12px;background:#fff;font:inherit;color:#2b2326"><option value="gai">Khách nhà gái</option><option value="trai">Khách nhà trai</option></select>
@@ -931,6 +931,10 @@
     checklist: {
       async load(){ const s = await getDoc(doc(db, "checklist_nguyenty", "main")); return s.exists() ? s.data() : null; },
       async save(d){ return setDoc(doc(db, "checklist_nguyenty", "main"), Object.assign({}, d, {updatedAt: serverTimestamp()})); }
+    },
+    invites: {
+      async load(){ const s = await getDoc(doc(db, "checklist_nguyenty", "invites")); return s.exists() ? (s.data().items || []) : null; },
+      async save(items){ return setDoc(doc(db, "checklist_nguyenty", "invites"), { items: items, updatedAt: serverTimestamp() }); }
     }
 
   };
@@ -1116,7 +1120,7 @@ window.addEventListener("resize", () => {
   function route(){
     if(isAdmin()){
       root.classList.add('on'); document.body.classList.add('adm-on'); document.body.classList.remove('w21-khoa'); var cv=document.getElementById('w21Mo'); if(cv)cv.hidden=true; var au=document.getElementById('music'); if(au)au.pause();
-      var ok=false; try{ ok=sessionStorage.getItem('w21_admin_nguyenty')==='1'; }catch(e){}
+      var ok=false; try{ ok=localStorage.getItem('w21_admin_nguyenty')==='1'||sessionStorage.getItem('w21_admin_nguyenty')==='1'; }catch(e){}
       if(ok) showApp();
       else { gate.style.display='block'; appEl.classList.remove('on'); setTimeout(function(){document.getElementById('admPw').focus();},50); }
     } else { root.classList.remove('on'); document.body.classList.remove('adm-on'); var cv2=document.getElementById('w21Mo'); if(cv2&&!cv2.classList.contains('da-mo'))cv2.hidden=false; }
@@ -1124,7 +1128,7 @@ window.addEventListener("resize", () => {
   window.addEventListener('hashchange', route);
 
   function tryLogin(){
-    if(document.getElementById('admPw').value===ADMIN_PASSWORD){ try{sessionStorage.setItem('w21_admin_nguyenty','1');}catch(e){} showApp(); }
+    if(document.getElementById('admPw').value===ADMIN_PASSWORD){ try{localStorage.setItem('w21_admin_nguyenty','1');sessionStorage.setItem('w21_admin_nguyenty','1');}catch(e){} showApp(); }
     else document.getElementById('admPwErr').textContent='Mật khẩu chưa đúng.';
   }
   document.getElementById('admPwBtn').addEventListener('click', tryLogin);
@@ -1137,6 +1141,7 @@ window.addEventListener("resize", () => {
     document.getElementById('admRsvpBody').innerHTML='<div class="qk-empty">Đang tải…</div>';
     document.getElementById('admWishBody').innerHTML='<div class="qk-empty">Đang tải…</div>';
     whenDB(function(){
+      invSyncFromCloud();
       window.WeddingDB.loadAll().then(function(list){ ALL=list; window.__qkAll=list; render(); window.dispatchEvent(new Event('qk-data')); })
         .catch(function(err){ document.getElementById('admRsvpBody').innerHTML='<div class="qk-empty">Lỗi tải: '+esc(err.message)+'</div>'; document.getElementById('admWishBody').innerHTML=''; console.error(err); });
     });
@@ -1255,20 +1260,60 @@ window.addEventListener("resize", () => {
     ALL.forEach(function(x){ rows.push([x.guestName||'',x.invitedAs||'',sideLb(x),x.attend||'',yes(x)?n(x):0,x.wish||'',fmtDate(x.createdAt)]); });
     var csv='﻿'+rows.map(function(r){return r.map(function(c){return '"'+String(c).replace(/"/g,'""')+'"';}).join(',');}).join('\n');
     var a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
-    a.download='khach-moi-thanh-hien-nhagai.csv'; document.body.appendChild(a); a.click(); a.remove();
+    a.download='khach-moi-nguyenty.csv'; document.body.appendChild(a); a.click(); a.remove();
   });
 
-  /* ===== link mời: tạo + lưu lại danh sách ===== */
-  var INV_KEY='hn_invites';
-  function invLoad(){ try{ return JSON.parse(localStorage.getItem(INV_KEY)||'[]'); }catch(e){ return []; } }
-  function invSave(a){ try{ localStorage.setItem(INV_KEY, JSON.stringify(a)); }catch(e){} }
+  /* ===== link mời: tạo + lưu lại danh sách (đồng bộ Firestore) ===== */
+  var INV_KEY='hn_invites', INV_MIG='hn_invites_synced_nguyenty';
+  function invLoadLocal(){ try{ return JSON.parse(localStorage.getItem(INV_KEY)||'[]'); }catch(e){ return []; } }
+  var INV=invLoadLocal();
+  function invLoad(){ return INV; }
+  function invSaveLocal(a){ INV=a; try{ localStorage.setItem(INV_KEY, JSON.stringify(a)); }catch(e){} }
+  function invSave(a){
+    invSaveLocal(a);
+    whenDB(function(){
+      if(window.WeddingDB && window.WeddingDB.invites){
+        window.WeddingDB.invites.save(a).then(function(){
+          try{ localStorage.setItem(INV_MIG,'1'); }catch(e){}
+        }).catch(function(err){ console.error('Sync invites error:', err); });
+      }
+    });
+  }
+  function invSyncFromCloud(){
+    if(!window.WeddingDB || !window.WeddingDB.invites) return;
+    window.WeddingDB.invites.load().then(function(cloud){
+      var local=invLoadLocal(), migrated=false;
+      try{ migrated=localStorage.getItem(INV_MIG)==='1'; }catch(e){}
+      if(cloud===null){
+        if(local.length){ invSave(local); }
+        else { try{ localStorage.setItem(INV_MIG,'1'); }catch(e){} }
+        return;
+      }
+      if(!migrated && local.length){
+        var map={}, merged=[];
+        cloud.concat(local).forEach(function(it){
+          if(!it||!it.name) return;
+          var k=norm(it.name);
+          if(!map[k] || (it.at||0)>(map[k].at||0)) map[k]=it;
+        });
+        Object.keys(map).forEach(function(k){ merged.push(map[k]); });
+        merged.sort(function(a,b){ return (b.at||0)-(a.at||0); });
+        invSave(merged);
+      } else {
+        invSaveLocal(cloud);
+        try{ localStorage.setItem(INV_MIG,'1'); }catch(e){}
+      }
+      render();
+      window.dispatchEvent(new Event('qk-data'));
+    }).catch(function(err){ console.error('Load invites error:', err); });
+  }
   function copyText(t, b, label){
     (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){ b.textContent='Đã chép ✓'; setTimeout(function(){b.textContent=label;},1500); })
       .catch(function(){ prompt('Chép:',t); });
   }
   function invRender(){
     var a=invLoad(), box=document.getElementById('admSaved');
-    if(!a.length){ box.innerHTML='<div class="qk-note">Link đã tạo sẽ được lưu ở đây (trên máy này).</div>'; return; }
+    if(!a.length){ box.innerHTML='<div class="qk-note">Link đã tạo sẽ được lưu và đồng bộ giữa các thiết bị tại đây.</div>'; return; }
     var names={}; ALL.filter(function(x){return x.attend;}).forEach(function(x){ names[sideOf(x)+'|'+norm(x.invitedAs)]=1; names[sideOf(x)+'|'+norm(x.guestName)]=1; });
     var h='<div class="qk-saved-hd"><span>Đã tạo '+a.length+' link</span><button class="qk-mini" id="admCopyAll">Chép tất cả</button></div>';
     a.forEach(function(it,i){
@@ -1461,7 +1506,7 @@ window.addEventListener("resize", () => {
     GIFTS.forEach(function(g){ rows.push([g.name||'',g.amount||0,g.side||'',g.group||'',g.method||'',g.note||'']); });
     var csv='﻿'+rows.map(function(r){return r.map(function(c){return '"'+String(c).replace(/"/g,'""')+'"';}).join(',');}).join('\n');
     var a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
-    a.download='so-tien-mung-thanh-hien-nhagai.csv'; document.body.appendChild(a); a.click(); a.remove();
+    a.download='so-tien-mung-nguyenty.csv'; document.body.appendChild(a); a.click(); a.remove();
   });
   if(KEY) openBook();
 
